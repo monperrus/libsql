@@ -638,3 +638,69 @@ impl WrapWal<InnerWal> for ManagedConnectionWalWrapper {
         ret
     }
 }
+#[cfg(test)]
+mod test {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    fn set_state(manager: &ConnectionManager, state: SlotState) {
+        manager.current.lock().as_mut().unwrap().state = state;
+    }
+
+    /// A writer that is queued, then leaves `acquire()` with SQLITE_BUSY because another
+    /// connection holds the slot for a checkpoint, leaves its entry in the write queue. When the
+    /// checkpoint releases, the lock is handed to that entry (`Notified`), which nobody claims.
+    /// The next writer must still get the lock instead of spinning forever on a past deadline.
+    #[test]
+    fn lock_handed_to_departed_waiter_is_passed_on() {
+        let manager = ConnectionManager::new(Duration::from_millis(100));
+        let writer = ManagedConnectionWalWrapper::new(manager.clone());
+        let checkpointer = ManagedConnectionWalWrapper::new(manager.clone());
+        let departed = ManagedConnectionWalWrapper::new(manager.clone());
+        let next = ManagedConnectionWalWrapper::new(manager.clone());
+
+        // writer holds the write lock
+        writer.acquire().unwrap();
+        set_state(&manager, SlotState::Acquired(SlotType::WriteTxn));
+
+        // the checkpointer queues first, then the departing writer
+        let (cp_tx, cp_rx) = mpsc::channel();
+        let cp = checkpointer.clone();
+        thread::spawn(move || {
+            cp.acquire().unwrap();
+            cp_tx.send(()).unwrap();
+        });
+        while manager.write_queue.len() < 1 {
+            thread::yield_now();
+        }
+        let (dep_tx, dep_rx) = mpsc::channel();
+        let dep = departed.clone();
+        thread::spawn(move || dep_tx.send(dep.acquire()).unwrap());
+        while manager.write_queue.len() < 2 {
+            thread::yield_now();
+        }
+
+        // the writer commits: the checkpointer gets the lock and starts checkpointing
+        writer.release();
+        cp_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        set_state(&manager, SlotState::Acquired(SlotType::Checkpoint));
+
+        // the departing writer wakes at its deadline, sees the checkpoint and gives up
+        let res = dep_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(res.is_err(), "departing writer should get SQLITE_BUSY");
+
+        // the checkpoint ends; then a new writer arrives
+        checkpointer.release();
+        let (next_tx, next_rx) = mpsc::channel();
+        let nx = next.clone();
+        thread::spawn(move || {
+            nx.acquire().unwrap();
+            next_tx.send(()).unwrap();
+        });
+        next_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("next writer never got the lock: it spins behind a departed waiter");
+    }
+}
