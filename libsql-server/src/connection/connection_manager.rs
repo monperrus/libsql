@@ -1,5 +1,5 @@
 use std::ops::Deref;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -91,7 +91,10 @@ pub struct ConnectionManagerInner {
     abort_handle: Mutex<HashMap<ConnId, Abort>>,
     /// threads waiting to acquire the lock
     /// todo: limit how many can be push
-    write_queue: crossbeam::deque::Injector<(ConnId, Unparker)>,
+    /// Waiters for the write lock. The flag is cleared when the waiter leaves `acquire()`
+    /// without the lock: its entry stays in the queue (an `Injector` has no removal), and
+    /// `schedule_next` skips it instead of handing the lock to nobody.
+    write_queue: crossbeam::deque::Injector<(ConnId, Arc<AtomicBool>, Unparker)>,
     txn_timeout_duration: Duration,
     /// the time we are given to acquire a transaction after we were given a slot
     acquire_timeout_duration: Duration,
@@ -134,6 +137,12 @@ impl ManagedConnectionWalWrapper {
         let mut enqueued = false;
         let enqueued_at = Instant::now();
         let sync_token = self.manager.sync_token.load(Ordering::SeqCst);
+        let waiting = Arc::new(AtomicBool::new(true));
+        // Leaving with an error after enqueuing: our queue entry must not be scheduled.
+        let leave = |err: rusqlite::ffi::Error| {
+            waiting.store(false, Ordering::SeqCst);
+            Err(err)
+        };
         loop {
             let mut current = self.manager.current.lock();
             // if current is not currently us, and we havent enqueued yet, then enqueue
@@ -143,7 +152,7 @@ impl ManagedConnectionWalWrapper {
             // method returned an error and we had to retry immediately, by re-entering this
             // function.
             if self.manager.sync_token.load(Ordering::SeqCst) != sync_token {
-                return Err(rusqlite::ffi::Error {
+                return leave(rusqlite::ffi::Error {
                     code: ErrorCode::DatabaseBusy,
                     extended_code: 517, // stale read
                 });
@@ -181,7 +190,7 @@ impl ManagedConnectionWalWrapper {
                     state: SlotState::Acquired(SlotType::Checkpoint),
                     ..
                 }) if id != self.id => {
-                    return Err(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY));
+                    return leave(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY));
                 }
                 _ => {}
             }
@@ -190,7 +199,7 @@ impl ManagedConnectionWalWrapper {
             if current.as_mut().map_or(true, |slot| slot.id != self.id) && !enqueued {
                 self.manager
                     .write_queue
-                    .push((self.id, parker.unparker().clone()));
+                    .push((self.id, waiting.clone(), parker.unparker().clone()));
                 enqueued = true;
                 tracing::debug!("enqueued");
             }
@@ -248,6 +257,36 @@ impl ManagedConnectionWalWrapper {
                                         "before_deadline?: {:?}",
                                         Instant::now() < deadline
                                     );
+                                }
+                            }
+                            // A connection notified but still not acquiring after the
+                            // transaction timeout is not coming: pass the lock on. Without
+                            // this, the deadline below is in the past and every waiter
+                            // busy-loops until the process restarts.
+                            SlotState::Notified
+                                if since_started >= self.manager.inner.txn_timeout_duration =>
+                            {
+                                tracing::warn!(
+                                    "connection {} was notified {since_started:?} ago and never took the write lock, scheduling the next one",
+                                    slot.id
+                                );
+                                match self.schedule_next(&mut current) {
+                                    Some(id) if id == self.id => {
+                                        current.as_mut().unwrap().state = SlotState::Acquiring;
+                                        break;
+                                    }
+                                    Some(_) => {
+                                        drop(current);
+                                        parker.park();
+                                    }
+                                    None => {
+                                        *current = Some(Slot {
+                                            id: self.id,
+                                            started_at: Instant::now(),
+                                            state: SlotState::Acquiring,
+                                        });
+                                        break;
+                                    }
                                 }
                             }
                             // we may want to limit how long a lock takes to go from notified
@@ -334,7 +373,12 @@ impl ManagedConnectionWalWrapper {
         let next = loop {
             match self.manager.write_queue.steal() {
                 Steal::Empty => break None,
-                Steal::Success(item) => break Some(item),
+                Steal::Success((id, waiting, unparker)) => {
+                    if waiting.load(Ordering::SeqCst) {
+                        break Some((id, unparker));
+                    }
+                    tracing::debug!("skipping id={id}: left acquire() without the lock");
+                }
                 Steal::Retry => (),
             }
         };
@@ -464,7 +508,7 @@ impl WrapWal<InnerWal> for ManagedConnectionWalWrapper {
             self.manager.sync_token.fetch_add(1, Ordering::SeqCst);
             let queue_len = self.manager.write_queue.len();
             for _ in 0..queue_len {
-                let (id, unparker) = self.manager.write_queue.steal().success().unwrap();
+                let (id, _, unparker) = self.manager.write_queue.steal().success().unwrap();
                 tracing::debug!("forcing queue sync for id={id}");
                 unparker.unpark();
             }
@@ -554,5 +598,72 @@ impl WrapWal<InnerWal> for ManagedConnectionWalWrapper {
         self.manager.inner.abort_handle.lock().remove(&self.id);
         tracing::debug!(id = self.id, "closed in {:?}", before.elapsed());
         ret
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    fn set_state(manager: &ConnectionManager, state: SlotState) {
+        manager.current.lock().as_mut().unwrap().state = state;
+    }
+
+    /// A writer that is queued, then leaves `acquire()` with SQLITE_BUSY because another
+    /// connection holds the slot for a checkpoint, leaves its entry in the write queue. When the
+    /// checkpoint releases, the lock is handed to that entry (`Notified`), which nobody claims.
+    /// The next writer must still get the lock instead of spinning forever on a past deadline.
+    #[test]
+    fn lock_handed_to_departed_waiter_is_passed_on() {
+        let manager = ConnectionManager::new(Duration::from_millis(100));
+        let writer = ManagedConnectionWalWrapper::new(manager.clone());
+        let checkpointer = ManagedConnectionWalWrapper::new(manager.clone());
+        let departed = ManagedConnectionWalWrapper::new(manager.clone());
+        let next = ManagedConnectionWalWrapper::new(manager.clone());
+
+        // writer holds the write lock
+        writer.acquire().unwrap();
+        set_state(&manager, SlotState::Acquired(SlotType::WriteTxn));
+
+        // the checkpointer queues first, then the departing writer
+        let (cp_tx, cp_rx) = mpsc::channel();
+        let cp = checkpointer.clone();
+        thread::spawn(move || {
+            cp.acquire().unwrap();
+            cp_tx.send(()).unwrap();
+        });
+        while manager.write_queue.len() < 1 {
+            thread::yield_now();
+        }
+        let (dep_tx, dep_rx) = mpsc::channel();
+        let dep = departed.clone();
+        thread::spawn(move || dep_tx.send(dep.acquire()).unwrap());
+        while manager.write_queue.len() < 2 {
+            thread::yield_now();
+        }
+
+        // the writer commits: the checkpointer gets the lock and starts checkpointing
+        writer.release();
+        cp_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        set_state(&manager, SlotState::Acquired(SlotType::Checkpoint));
+
+        // the departing writer wakes at its deadline, sees the checkpoint and gives up
+        let res = dep_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(res.is_err(), "departing writer should get SQLITE_BUSY");
+
+        // the checkpoint ends; then a new writer arrives
+        checkpointer.release();
+        let (next_tx, next_rx) = mpsc::channel();
+        let nx = next.clone();
+        thread::spawn(move || {
+            nx.acquire().unwrap();
+            next_tx.send(()).unwrap();
+        });
+        next_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("next writer never got the lock: it spins behind a departed waiter");
     }
 }
